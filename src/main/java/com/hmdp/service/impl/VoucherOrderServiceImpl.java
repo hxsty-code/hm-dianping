@@ -115,6 +115,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
         @Override
         public void run() {
+
+            // 开机先查账：把上次进程崩溃时"已投递但未 ACK"的消息补回来
+            try {
+                int count = handlePendingList();
+                if (count > 0){
+                    log.warn("启动补偿处理了 " + count + " 条 pending 消息");
+                }
+            } catch (Exception e) {
+                // 兜一层：run() 里抛出未捕获异常，这个消费线程会直接死掉，且不会自动重启
+                log.error("启动补偿异常", e);
+            }
+
             while (true) {
                 try {
                     // 1、获取消息队列中的订单信息 xreadgroup group g1 c1 count 1 block 2000 streams stream.orders >
@@ -146,7 +158,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         /**
          * 处理pending-list中的订单
          */
-        private void handlePendingList() {
+        private int handlePendingList() {
+            int count = 0;  // 记录处理的订单数量
             while (true) {
                 try {
                     // 1、获取pending-list中的订单信息 xreadgroup group g1 c1 count 1 streams stream.orders 0
@@ -168,6 +181,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     handleVoucherOrder(voucherOrder);
                     // 5、ACK确认 XACK stream.orders g1 id
                     stringRedisTemplate.opsForStream().acknowledge(STREAM_ORDERS_KEY, CONSUMER_GROUP, record.getId());
+                    count++;
                 } catch (Exception e) {
                     log.error("处理pending-list异常", e);
                     // 失败的消息因未ACK会立即被再次读出，休眠片刻避免空转占用CPU
@@ -175,10 +189,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                         Thread.sleep(20);
                     } catch (InterruptedException ex) {
                         Thread.currentThread().interrupt();
-                        return;
+                        return count;
                     }
                 }
             }
+            return count;
         }
     }
 
