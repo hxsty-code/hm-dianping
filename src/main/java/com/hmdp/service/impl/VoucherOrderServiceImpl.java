@@ -27,6 +27,7 @@ import javax.annotation.Resource;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -59,6 +60,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private static final String STREAM_ORDERS_KEY = "stream.orders";
     private static final String CONSUMER_GROUP   = "g1";
     private static final String CONSUMER_NAME    = "c1";
+    // 补偿机制里单条消息的最大重试次数，超过就放弃，避免堵死整个消费线程
+    private static final int MAX_RETRY = 3;
 
     // 创建字节数组对象
     private static byte[] b(String s) {
@@ -159,8 +162,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
          * 处理pending-list中的订单
          */
         private int handlePendingList() {
-            int count = 0;  // 记录处理的订单数量
+            // 记录处理的订单数量
+            int count = 0;
+            // 记录本轮每条消息失败了几次：消息ID -> 失败次数（进程重启归零，够用）
+            Map<String, Integer> retryMap = new HashMap<>();
+
             while (true) {
+                // 记录当前处理的消息
+                MapRecord<String, Object, Object> record = null;
                 try {
                     // 1、获取pending-list中的订单信息 xreadgroup group g1 c1 count 1 streams stream.orders 0
                     List<MapRecord<String, Object, Object>> list = stringRedisTemplate.opsForStream().read(
@@ -174,16 +183,37 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                         break;
                     }
                     // 3、解析消息中的订单信息
-                    MapRecord<String, Object, Object> record = list.get(0);
+                    record = list.get(0);
                     Map<Object, Object> values = record.getValue();
                     VoucherOrder voucherOrder = BeanUtil.fillBeanWithMap(values, new VoucherOrder(), true);
                     // 4、如果获取成功，创建订单
                     handleVoucherOrder(voucherOrder);
                     // 5、ACK确认 XACK stream.orders g1 id
                     stringRedisTemplate.opsForStream().acknowledge(STREAM_ORDERS_KEY, CONSUMER_GROUP, record.getId());
+                    // 6、成功了就把它的失败计数清零
+                    retryMap.remove(record.getId().getValue());
+                    // 7、处理订单数量加一
                     count++;
                 } catch (Exception e) {
-                    log.error("处理pending-list异常", e);
+                    // 获取消息ID，如果记录不存在则返回 null
+                    String id = (record == null) ? null : record.getId().getValue();
+                    // 获取失败次数，如果ID不存在则返回0，存在则对 id 对应的计数进行加 1 操作（失败次数加一）
+                    int times = (id == null) ? 0 : retryMap.merge(id, 1, Integer::sum);
+
+                    // 先打异常栈：即使这条消息随后被放弃，也要留下现场（放弃那次最需要看栈）
+                    log.error("处理pending-list异常，第 " + times + " 次失败", e);
+
+                    // 如果失败次数达到上限，则放弃这条消息
+                    if (times >= MAX_RETRY) {
+                        // 超过上限：放弃这条，签收掉，让后面的消息能继续走
+                        stringRedisTemplate.opsForStream()
+                                .acknowledge(STREAM_ORDERS_KEY, CONSUMER_GROUP, id);
+                        // 从重试次数中移除
+                        retryMap.remove(id);
+                        log.error("消息 " + id + " 连续失败 " + times + " 次，已放弃并转入死信告警");
+                        continue;   // 不 sleep，立刻处理下一条
+                    }
+
                     // 失败的消息因未ACK会立即被再次读出，休眠片刻避免空转占用CPU
                     try {
                         Thread.sleep(20);
