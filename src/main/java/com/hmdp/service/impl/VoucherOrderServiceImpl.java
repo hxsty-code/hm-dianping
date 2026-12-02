@@ -26,10 +26,7 @@ import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -62,6 +59,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private static final String CONSUMER_NAME    = "c1";
     // 补偿机制里单条消息的最大重试次数，超过就放弃，避免堵死整个消费线程
     private static final int MAX_RETRY = 3;
+    // 死信队列：处理不了的消息原样转存到这里，供人工排查/重放
+    private static final String STREAM_ORDERS_DLQ_KEY = "stream.orders.dlq";
+    // 死信最多保留多少条，防止它自己无限变长
+    private static final int DLQ_MAX_SIZE = 1000;
 
     // 创建字节数组对象
     private static byte[] b(String s) {
@@ -203,14 +204,41 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     // 先打异常栈：即使这条消息随后被放弃，也要留下现场（放弃那次最需要看栈）
                     log.error("处理pending-list异常，第 " + times + " 次失败", e);
 
-                    // 如果失败次数达到上限，则放弃这条消息
+                    // 如果失败次数达到上限，则转入死信队列
                     if (times >= MAX_RETRY) {
-                        // 超过上限：放弃这条，签收掉，让后面的消息能继续走
-                        stringRedisTemplate.opsForStream()
-                                .acknowledge(STREAM_ORDERS_KEY, CONSUMER_GROUP, id);
-                        // 从重试次数中移除
-                        retryMap.remove(id);
-                        log.error("消息 " + id + " 连续失败 " + times + " 次，已放弃并转入死信告警");
+                        try {
+                            // ① 先把消息原样写进死信队列（附上失败次数与原因）
+                            Map<String, String> dlqMap = new LinkedHashMap<>(); // 创建一个LinkedHashMap来存储消息数据，确保顺序
+                            record.getValue().forEach((k, v) ->
+                                    dlqMap.put(String.valueOf(k), String.valueOf(v)));
+                            dlqMap.put("_srcId", id);
+                            dlqMap.put("_retry", String.valueOf(times));
+                            String reason = String.valueOf(e.getMessage());
+                            dlqMap.put("_reason", reason.length() > 200 ? reason.substring(0, 200) : reason);
+                            dlqMap.put("_time", String.valueOf(System.currentTimeMillis()));
+                            // xadd stream.orders.dlq * dlqMap
+                            stringRedisTemplate.opsForStream().add(
+                                    StreamRecords.newRecord().in(STREAM_ORDERS_DLQ_KEY).ofStrings(dlqMap));
+
+                            // ② 死信写成功之后，才允许签收原消息（顺序不能反）
+                            stringRedisTemplate.opsForStream()
+                                    .acknowledge(STREAM_ORDERS_KEY, CONSUMER_GROUP, id);
+
+                            // ③ 死信队列也要限长，否则它自己会无限长
+                            stringRedisTemplate.opsForStream().trim(STREAM_ORDERS_DLQ_KEY, DLQ_MAX_SIZE);
+
+                            retryMap.remove(id);
+                            log.error("消息 " + id + " 连续失败 " + times + " 次，已转入死信 " + STREAM_ORDERS_DLQ_KEY);
+                        } catch (Exception dlqEx) {
+                            // 写死信失败：绝不 ACK，把消息留在 pending 里，下次启动再试
+                            log.error("消息 " + id + " 转入死信失败，保留在 pending 中待下次重试", dlqEx);
+                            try {
+                                Thread.sleep(20);   // 避免紧循环空转
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return count;
+                            }
+                        }
                         continue;   // 不 sleep，立刻处理下一条
                     }
 
@@ -218,8 +246,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     try {
                         Thread.sleep(20);
                     } catch (InterruptedException ex) {
-                        Thread.currentThread().interrupt();
-                        return count;
+                        Thread.currentThread().interrupt(); // 恢复中断标记，不吞掉中断信号
+                        return count;                       // 返回已处理的消息数量
                     }
                 }
             }
