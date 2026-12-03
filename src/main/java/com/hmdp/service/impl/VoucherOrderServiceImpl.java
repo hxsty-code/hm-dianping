@@ -64,11 +64,6 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     // 死信最多保留多少条，防止它自己无限变长
     private static final int DLQ_MAX_SIZE = 1000;
 
-    // 创建字节数组对象
-    private static byte[] b(String s) {
-        return s.getBytes(StandardCharsets.UTF_8);
-    }
-
     // 创建脚本对象
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
     static {
@@ -89,8 +84,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private void init() {
         try {
             // 创建消费组 xgroup create stream.orders g1 0 mkstream
-            stringRedisTemplate.execute((RedisCallback<Object>) c -> c.execute("XGROUP",
-                    b("CREATE"), b(STREAM_ORDERS_KEY), b(CONSUMER_GROUP), b("0"), b("MKSTREAM")));
+            // 用 RedisStreamCommands 的 xGroupCreate，第 4 个参数 true 就是 MKSTREAM
+            stringRedisTemplate.execute((RedisCallback<String>) c -> c.xGroupCreate(
+                    STREAM_ORDERS_KEY.getBytes(StandardCharsets.UTF_8),
+                    CONSUMER_GROUP, ReadOffset.from("0"), true));
             log.warn("消费组 " + CONSUMER_GROUP + " 创建成功");
         } catch (Exception e) {
             if (isBusyGroup(e)) {
